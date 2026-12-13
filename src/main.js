@@ -4,6 +4,7 @@ import { collections, getPhoto, getWeather, inMoscow, loadRoutes, MOSCOW, recomm
 import { arrivalTime, bearingBetween, createVoice, describe, formatDistance, formatTime, makeJourney, metersBetween, spokenCue } from './navigation.js'
 import { maxNavigationAccuracy, trackJourney } from './live-navigation.js'
 import { configureUtterance, russianVoices, setAudioSession, voiceStyles } from './speech.js'
+import { createTripMusic } from './trip-music.js'
 import { navFrame, searchResults, tabBar, toolbar, view } from './views.js'
 
 const get = id => document.getElementById(id)
@@ -51,6 +52,14 @@ let pendingInstall
 let activeUtterance
 let pickField = ''
 let tilesReady = false
+const tripMusic = createTripMusic({
+  canPlay: () => Boolean(state.nav && !state.nav.finished && !state.muted && !document.hidden),
+  voiceBusy: () => Boolean(recognition || activeUtterance || window.speechSynthesis?.speaking),
+  onPlayback: playing => {
+    if (playing) setAudioSession('playback')
+    else if (!recognition && !activeUtterance) setAudioSession('auto')
+  },
+})
 
 function notice(message) {
   const toast = get('toast')
@@ -399,7 +408,7 @@ function stopGpsFollow() {
 function cancelSpeech() {
   activeUtterance = null
   window.speechSynthesis?.cancel()
-  if (!recognition) setAudioSession('auto')
+  if (!recognition && !tripMusic.playing) setAudioSession('auto')
 }
 
 function speak(line, interrupt = false, preview = false) {
@@ -416,6 +425,7 @@ function speak(line, interrupt = false, preview = false) {
     listener.abort()
   }
   if (interrupt) cancelSpeech()
+  tripMusic.interrupt()
   const message = new SpeechSynthesisUtterance(line)
   configureUtterance(message, russianVoices(window.speechSynthesis), state.voiceStyle, state.voiceURI)
   setAudioSession('playback')
@@ -449,6 +459,7 @@ function voiceSearch() {
   if (state.view !== 'search') openSearch('', '', false)
   const search = state.search
   recognition?.abort()
+  tripMusic.interrupt()
   cancelSpeech()
   setAudioSession('auto')
   const listener = new Recognition()
@@ -507,6 +518,8 @@ function startNavigation() {
     offRouteFix: null, rerouting: false, nextRerouteAt: 0, panel: false, north: false,
   }
   state.nav = nav
+  if (!state.muted) tripMusic.prepare()
+  tripMusic.start()
   stopGpsFollow()
   stopMapGpsWatch()
   map?.clearGPS()
@@ -623,6 +636,7 @@ function updateRouteProgress(nav, fix) {
   paintProgress()
   if (sample.finished) {
     nav.finished = true
+    tripMusic.stop()
     stopNavigationGPS(nav)
     sayCue({ maneuver: { type: 'arrive' } }, 0, true)
     void keepAwake?.release()
@@ -703,6 +717,7 @@ async function rerouteFromGPS(nav, fix) {
 function endNavigation() {
   stopNavigationGPS(state.nav)
   requests.reroute?.abort()
+  tripMusic.stop()
   cancelSpeech()
   void keepAwake?.release()
   keepAwake = undefined
@@ -847,10 +862,15 @@ const actions = {
   'nav-mute': () => {
     state.muted = !state.muted
     persist('muted', state.muted)
-    if (state.muted) cancelSpeech()
-    else if (state.nav.sample && !state.nav.status) {
-      const { sample } = state.nav
-      sayCue(sample.finished ? { maneuver: { type: 'arrive' } } : sample.next, sample.finished ? 0 : sample.toManeuver, true)
+    if (state.muted) {
+      tripMusic.interrupt()
+      cancelSpeech()
+    } else {
+      if (!state.nav.finished) tripMusic.prepare()
+      if (state.nav.sample && !state.nav.status) {
+        const { sample } = state.nav
+        sayCue(sample.finished ? { maneuver: { type: 'arrive' } } : sample.next, sample.finished ? 0 : sample.toManeuver, true)
+      }
     }
     paintNavFrame()
   },
@@ -950,7 +970,14 @@ document.addEventListener('keydown', event => {
   if (state.nav?.panel) closePanel()
   else if (state.view !== 'home' && !state.nav) toggleDrawer(false)
 })
-document.addEventListener('visibilitychange', () => { if (!document.hidden && state.nav && (!keepAwake || keepAwake.released)) void lockScreen() })
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    tripMusic.interrupt()
+  } else if (state.nav && !state.nav.finished) {
+    if (!state.muted) tripMusic.prepare()
+    if (!keepAwake || keepAwake.released) void lockScreen()
+  }
+})
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); pendingInstall = event })
 window.addEventListener('offline', () => mapNotice('Вы офлайн. Для новых данных карты нужен интернет.'))
 window.addEventListener('online', () => mapNotice(''))
