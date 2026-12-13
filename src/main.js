@@ -3,6 +3,7 @@ import { icon } from './icons.js'
 import { collections, getPhoto, getWeather, inMoscow, loadRoutes, MOSCOW, recommendations, searchPlaces } from './services.js'
 import { arrivalTime, bearingBetween, createVoice, describe, formatDistance, formatTime, makeJourney, metersBetween, spokenCue } from './navigation.js'
 import { maxNavigationAccuracy, trackJourney } from './live-navigation.js'
+import { configureUtterance, russianVoices, setAudioSession, voiceStyles } from './speech.js'
 import { navFrame, searchResults, tabBar, toolbar, view } from './views.js'
 
 const get = id => document.getElementById(id)
@@ -31,6 +32,7 @@ function persist(key, value) {
 const blankTrip = kind => ({ kind, start: null, end: null, routes: [], selected: 0, loading: false, error: '' })
 const state = {
   view: 'home', expanded: false, theme: stored('theme', 'dark'), strong: stored('strong', true),
+  voiceStyle: stored('voiceStyle', 'cartoon'), voiceURI: stored('voiceURI', ''), voices: russianVoices(window.speechSynthesis),
   bookmarks: stored('bookmarks', []), history: stored('history', []),
   muted: stored('muted', false), overview: false, traffic: false,
   bearing: 0, weather: null, weatherLoading: true, gps: null, gpsFollowing: false,
@@ -87,15 +89,19 @@ function compass(bearing) {
 function render() {
   document.documentElement.dataset.theme = state.theme
   const isNav = Boolean(state.nav)
-  drawer.hidden = isNav
+  const navPanel = Boolean(state.nav?.panel)
+  drawer.hidden = isNav && !navPanel
   navigation.hidden = !isNav
+  get('tabs').hidden = isNav
+  grip.hidden = isNav
   get('map-ui').hidden = isNav
   get('fix-map').hidden = !state.trip.routes.length
   app.dataset.view = isNav ? 'navigation' : state.view
+  app.dataset.navPanel = String(navPanel)
   drawer.dataset.expanded = String(state.expanded)
   grip.setAttribute('aria-expanded', String(state.view !== 'home' || state.expanded))
   grip.setAttribute('aria-label', state.view !== 'home' || state.expanded ? 'Свернуть панель' : 'Развернуть панель')
-  if (isNav) return
+  if (isNav && !navPanel) return
   drawerView.innerHTML = view(state)
   drawerView.scrollTop = 0
   const tripTab = state.trip.kind === 'taxi' && state.view !== 'home' && ['route', 'pick'].includes(state.view)
@@ -197,7 +203,8 @@ async function openCategory(key) {
   state.category = category
   changeView('category')
   try {
-    category.places = await searchPlaces({ category: key, center: map?.center() || MOSCOW, signal: request.signal })
+    const center = state.nav?.fix?.point || map?.center() || MOSCOW
+    category.places = await searchPlaces({ category: key, center, signal: request.signal })
   } catch {
     if (request.signal.aborted) return
     category.error = true
@@ -213,7 +220,7 @@ async function openPlace(place) {
   if (!place) return
   state.place = place
   changeView('place')
-  requestAnimationFrame(() => { if (state.place === place && state.view === 'place') map?.showPlace(place.point) })
+  requestAnimationFrame(() => { if (!state.nav && state.place === place && state.view === 'place') map?.showPlace(place.point) })
   if (place.photo) return
   const request = controller('photo')
   try {
@@ -390,30 +397,39 @@ function stopGpsFollow() {
 }
 
 function cancelSpeech() {
-  window.speechSynthesis?.cancel()
   activeUtterance = null
+  window.speechSynthesis?.cancel()
+  if (!recognition) setAudioSession('auto')
 }
 
-function speak(line, interrupt = false) {
+function speak(line, interrupt = false, preview = false) {
   const caption = get('nav-caption')
   if (caption) caption.textContent = line
-  if (!window.speechSynthesis || !window.SpeechSynthesisUtterance || (state.nav && state.muted)) {
+  if (!window.speechSynthesis || !window.SpeechSynthesisUtterance || (state.nav && state.muted && !preview)) {
     if (!state.nav) notice('Озвучка недоступна в этом браузере.')
     return
   }
   if (window.speechSynthesis.speaking && !interrupt) return
+  if (recognition) {
+    const listener = recognition
+    recognition = null
+    listener.abort()
+  }
   if (interrupt) cancelSpeech()
   const message = new SpeechSynthesisUtterance(line)
-  const russian = window.speechSynthesis.getVoices().filter(voice => /^ru\b/i.test(voice.lang))
-  message.lang = 'ru-RU'
-  message.voice = russian.find(voice => voice.localService) || russian[0] || null
-  message.rate = 1.03
-  message.pitch = 1
+  configureUtterance(message, russianVoices(window.speechSynthesis), state.voiceStyle, state.voiceURI)
+  setAudioSession('playback')
   activeUtterance = message
-  message.onend = () => { if (activeUtterance === message) activeUtterance = null }
-  message.onerror = event => {
-    if (activeUtterance !== message || ['interrupted', 'canceled'].includes(event.error)) return
+  const releaseAudio = () => {
+    if (activeUtterance !== message) return
     activeUtterance = null
+    if (!recognition) setAudioSession('auto')
+  }
+  message.onend = releaseAudio
+  message.onerror = event => {
+    if (activeUtterance !== message) return
+    releaseAudio()
+    if (['interrupted', 'canceled'].includes(event.error)) return
     if (!state.muted || !state.nav) notice('Русский голос недоступен. Проверьте голоса в настройках устройства.')
   }
   window.speechSynthesis.speak(message)
@@ -433,6 +449,8 @@ function voiceSearch() {
   if (state.view !== 'search') openSearch('', '', false)
   const search = state.search
   recognition?.abort()
+  cancelSpeech()
+  setAudioSession('auto')
   const listener = new Recognition()
   recognition = listener
   listener.lang = 'ru-RU'
@@ -448,10 +466,15 @@ function voiceSearch() {
     if (recognition !== listener || event.error === 'aborted') return
     notice(event.error === 'not-allowed' ? 'Разрешите доступ к микрофону.' : 'Речь не распознана. Попробуйте ещё раз.')
   }
-  listener.onend = () => { if (recognition === listener) recognition = null }
+  listener.onend = () => {
+    if (recognition !== listener) return
+    recognition = null
+    setAudioSession('auto')
+  }
   try {
     listener.start()
   } catch {
+    recognition = null
     notice('Голосовой поиск временно недоступен.')
   }
 }
@@ -481,13 +504,14 @@ function startNavigation() {
   const nav = {
     route, track: trackJourney(journey), sample: null, fix: null, status: 'Определяем геопозицию…',
     detail: '', retryGPS: false, finished: false, cue: '', cueAt: performance.now(),
-    offRouteFix: null, rerouting: false, nextRerouteAt: 0,
+    offRouteFix: null, rerouting: false, nextRerouteAt: 0, panel: false, north: false,
   }
   state.nav = nav
   stopGpsFollow()
   stopMapGpsWatch()
   map?.clearGPS()
   render()
+  map?.setNavigation(true)
   map?.showRoutes([route], route.id)
   updatePins()
   paintNavFrame()
@@ -525,6 +549,9 @@ function paintProgress() {
   label('nav-distance', progress ? formatDistance(progress.remaining) : '—')
   label('nav-arrival', progress ? arrivalTime(progress.time) : '—')
   get('gps-retry').hidden = !retryGPS
+  get('nav-progress').value = progress ? Math.max(0, 1 - progress.remaining / state.nav.route.distance) : 0
+  const nearby = progress && !progress.finished && progress.toManeuver <= 160 && !state.overview
+  map?.setManeuver(nearby ? next : null, symbol)
 }
 
 function stopNavigationGPS(nav) {
@@ -571,7 +598,7 @@ function updateNavigationPosition(nav, position) {
       : previous?.bearing ?? nav.route.legs[0].steps[0].maneuver.bearing_after ?? 0
   nav.fix = { point, accuracy, timestamp, bearing }
   nav.retryGPS = false
-  map?.follow(point, bearing, !state.overview, !previous)
+  map?.follow(point, bearing, { moveCamera: !state.overview, snap: !previous, north: nav.north })
   if (accuracy > maxNavigationAccuracy) {
     nav.status = 'Низкая точность GPS'
     nav.detail = 'Ожидаем более точные координаты.'
@@ -659,6 +686,7 @@ async function rerouteFromGPS(nav, fix) {
     nav.cueAt = performance.now()
     map?.showRoutes([route], route.id)
     if (state.overview) map?.overview(route)
+    if (nav.panel && state.view === 'steps') render()
     if (!nav.retryGPS && nav.fix.accuracy <= maxNavigationAccuracy) {
       speak(decorate('', 'Маршрут перестроен', '', state.strong), true)
       updateRouteProgress(nav, nav.fix)
@@ -681,6 +709,7 @@ function endNavigation() {
   state.nav = null
   navigation.replaceChildren()
   map?.end()
+  map?.setNavigation(false)
   if (state.gps) map?.setGPS(state.gps.point, false)
   cancelTrip()
 }
@@ -690,7 +719,33 @@ function toggleOverview() {
   paintNavFrame()
   const nav = state.nav
   if (state.overview) map?.overview(nav.route)
-  else if (nav.fix) map?.follow(nav.fix.point, nav.fix.bearing, true, true)
+  else if (nav.fix) map?.follow(nav.fix.point, nav.fix.bearing, { snap: true, north: nav.north })
+}
+
+function recenterNavigation() {
+  const nav = state.nav
+  if (state.overview) {
+    toggleOverview()
+    return
+  }
+  if (nav.fix) map?.follow(nav.fix.point, nav.fix.bearing, { snap: true, north: nav.north })
+  else notice('Ожидаем геопозицию.')
+}
+
+function openNavigationPanel(section) {
+  state.nav.panel = true
+  if (section === 'search') openSearch()
+  else if (['parking', 'fuel'].includes(section)) void openCategory(section)
+  else changeView(section)
+}
+
+function closePanel() {
+  if (state.nav) {
+    state.nav.panel = false
+    changeView('route')
+    return
+  }
+  showHome()
 }
 
 async function updateWeather() {
@@ -719,7 +774,7 @@ function install() {
 
 const actions = {
   home: () => { if (state.trip.start || state.trip.end) cancelTrip(); else showHome() },
-  close: showHome,
+  close: closePanel,
   profile: () => changeView('profile'),
   layers: () => changeView('layers'),
   north: () => map?.north(),
@@ -742,7 +797,7 @@ const actions = {
   'route-place': () => setTrip('car', state.place),
   'route-start': () => openSearch('start'),
   'route-end': () => openSearch('end'),
-  'close-search': () => state.search.field ? changeView('route') : showHome(),
+  'close-search': () => state.search.field ? changeView('route') : closePanel(),
   'clear-history': () => { state.history = []; persist('history', []); renderSearch() },
   'search-retry': () => scheduleQuery(state.search.query, true),
   history: i => { get('query').value = state.history[i]; scheduleQuery(state.history[i], true) },
@@ -764,7 +819,14 @@ const actions = {
   'theme-dark': () => changeTheme('dark'),
   'theme-light': () => changeTheme('light'),
   'toggle-strong': () => { state.strong = !state.strong; persist('strong', state.strong); render() },
-  listen: () => speak(decorate('Через триста метров', 'Поверните направо', '', state.strong), true),
+  'voice-style': index => {
+    const style = voiceStyles[index]
+    if (!style) return
+    state.voiceStyle = style.id
+    persist('voiceStyle', style.id)
+    render()
+  },
+  listen: () => speak(decorate('Через триста метров', 'Поверните направо', '', state.strong), true, true),
   install,
   'route-retry': recalculate,
   'close-route': cancelTrip,
@@ -793,6 +855,23 @@ const actions = {
     paintNavFrame()
   },
   'nav-overview': toggleOverview,
+  'nav-recenter': recenterNavigation,
+  'nav-north': () => {
+    const nav = state.nav
+    nav.north = !nav.north
+    if (nav.north && (state.overview || !nav.fix)) map?.north()
+    else recenterNavigation()
+    paintNavFrame()
+  },
+  'nav-plus': () => map?.zoom(1, !state.overview),
+  'nav-minus': () => map?.zoom(-1, !state.overview),
+  'nav-steps': () => openNavigationPanel('steps'),
+  'nav-layers': () => openNavigationPanel('layers'),
+  'nav-parking': () => openNavigationPanel('parking'),
+  'nav-search': () => openNavigationPanel('search'),
+  'nav-fuel': () => openNavigationPanel('fuel'),
+  'nav-bookmarks': () => openNavigationPanel('bookmarks'),
+  'nav-profile': () => openNavigationPanel('profile'),
   'nav-end': endNavigation,
 }
 
@@ -838,6 +917,12 @@ app.addEventListener('input', event => {
   if (event.target.id === 'query') scheduleQuery(event.target.value)
 })
 
+app.addEventListener('change', event => {
+  if (event.target.id !== 'system-voice') return
+  state.voiceURI = event.target.value
+  persist('voiceURI', state.voiceURI)
+})
+
 app.addEventListener('submit', event => {
   event.preventDefault()
   if (event.target.id === 'search-form') {
@@ -861,13 +946,18 @@ app.addEventListener('error', event => {
 }, true)
 
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && state.view !== 'home' && !state.nav) toggleDrawer(false)
+  if (event.key !== 'Escape') return
+  if (state.nav?.panel) closePanel()
+  else if (state.view !== 'home' && !state.nav) toggleDrawer(false)
 })
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state.nav && (!keepAwake || keepAwake.released)) void lockScreen() })
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); pendingInstall = event })
 window.addEventListener('offline', () => mapNotice('Вы офлайн. Для новых данных карты нужен интернет.'))
 window.addEventListener('online', () => mapNotice(''))
-window.speechSynthesis?.getVoices()
+window.speechSynthesis?.addEventListener('voiceschanged', () => {
+  state.voices = russianVoices(window.speechSynthesis)
+  if (state.view === 'profile') render()
+})
 
 render()
 renderToolbar()
@@ -907,9 +997,11 @@ async function initializeMap() {
     }, state.theme)
     map.setTraffic(state.traffic)
     if (state.nav) {
+      map.setNavigation(true)
       map.showRoutes([state.nav.route], state.nav.route.id)
       const fix = state.nav.fix
-      if (fix) map.follow(fix.point, fix.bearing, !state.overview, true)
+      if (fix) map.follow(fix.point, fix.bearing, { moveCamera: !state.overview, snap: true, north: state.nav.north })
+      paintProgress()
     } else {
       map.showRoutes(state.trip.routes, state.trip.selected, state.view === 'route' && state.trip.routes.length > 0)
       if (state.gps) map.setGPS(state.gps.point, state.gpsFollowing)

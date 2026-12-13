@@ -11,6 +11,7 @@ let lastRoute = 0
 export const collections = {
   food: { title: 'Где поесть', tag: 'amenity:restaurant', icon: 'food' },
   fuel: { title: 'Заправки', tag: 'amenity:fuel', icon: 'fuel' },
+  parking: { title: 'Парковки', tag: 'amenity:parking', icon: 'parking' },
   transit: { title: 'Метро и транспорт', tag: 'railway:station', icon: 'train' },
   shop: { title: 'Магазины', tag: 'shop', icon: 'shop' },
 }
@@ -70,14 +71,14 @@ function keep(cache, key, value) {
 }
 
 const categories = {
-  fuel: 'fuel', restaurant: 'food', cafe: 'food', fast_food: 'food',
+  fuel: 'fuel', parking: 'parking', restaurant: 'food', cafe: 'food', fast_food: 'food',
   station: 'train', subway_entrance: 'train', park: 'park',
 }
 
 export function asPlace(feature) {
   const p = feature.properties
   const address = [p.street, p.housenumber].filter(Boolean).join(', ')
-  const name = p.name || address || p.locality || p.district || p.city || p.state
+  const name = p.name || (p.osm_value === 'parking' ? 'Парковка' : address || p.locality || p.district || p.city || p.state)
   if (!name || feature.geometry?.type !== 'Point') return null
   const area = p.city || p.county || p.state
   const detail = [...new Set([address, area].filter(part => part && part !== name))].join(' · ')

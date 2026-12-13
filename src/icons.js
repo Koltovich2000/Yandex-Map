@@ -2,7 +2,7 @@ import {
   Activity, ArrowLeftRight, ArrowRight, ArrowUp, Building2,
   ArrowUpLeft, ArrowUpRight, Bookmark, CarFront, Check, ChevronDown, ChevronRight,
   CircleHelp, Cloud, CloudDrizzle, CloudLightning, CloudRain, CloudSnow, CloudSun, Compass, CornerUpLeft, CornerUpRight,
-  Crosshair, Flag, Fuel, History, Landmark, Layers2, Map, MapPin, Mic, Minus, Moon, Navigation,
+  Crosshair, Flag, Fuel, History, Landmark, Layers2, List, Map, MapPin, Mic, Minus, Moon, Navigation, ParkingSquare,
   Plus, RotateCcw, Route, Search, Settings2, ShoppingBag, Sparkles, Sun, TrainFront,
   Trees, Undo2, UserRound, Utensils, Volume2, VolumeX, Wind, X, createElement,
 } from 'lucide'
@@ -18,6 +18,7 @@ const icons = {
   search: Search, sliders: Settings2, shop: ShoppingBag, ai: Sparkles, sun: Sun, train: TrainFront,
   park: Trees, profile: UserRound, food: Utensils, landmark: Landmark, building: Building2, sound: Volume2, muted: VolumeX, wind: Wind,
   close: X, uturn: Undo2, turnLeft: CornerUpLeft, turnRight: CornerUpRight,
+  list: List, parking: ParkingSquare,
 }
 const markup = {}
 

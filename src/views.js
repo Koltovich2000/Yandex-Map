@@ -1,6 +1,7 @@
 import { icon } from './icons.js'
-import { arrivalTime, formatDistance, formatTime } from './navigation.js'
+import { arrivalTime, describe, formatDistance, formatTime } from './navigation.js'
 import { collections, recommendations } from './services.js'
+import { voiceStyles } from './speech.js'
 
 export const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({
   '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
@@ -147,7 +148,7 @@ export function searchResults(state) {
   return status('Что ищем?', 'Введите название, адрес или станцию метро.')
 }
 
-function placePanel(place, saved) {
+function placePanel(place, saved, canRoute) {
   return header(escape(place.name)) + `
     <p class="panel-description">${escape(place.detail || 'Москва и область')}</p>
     ${place.photo ? `<figure class="place-photo">
@@ -155,7 +156,7 @@ function placePanel(place, saved) {
       <figcaption>Фото · <a href="${escape(place.photoSource)}" target="_blank" rel="noopener">${escape(place.credit)}</a></figcaption>
     </figure>` : ''}
     <div class="panel-actions">
-      ${actionButton('route-place', 'route', 'Сюда', 'primary')}
+      ${canRoute ? actionButton('route-place', 'route', 'Сюда', 'primary') : ''}
       ${iconButton('toggle-bookmark', 'save', saved ? 'Убрать из закладок' : 'Сохранить в закладки', saved ? 'is-on' : '', 'aria-pressed="' + saved + '"')}
     </div>`
 }
@@ -195,7 +196,18 @@ function settings(state) {
   return header('Профиль и настройки') + `
     <div class="panel-list">
       ${option('toggle-strong', 'sound', 'Крепкая лексика', state.strong ? 'Включена · 18+' : 'Выключена', state.strong, 'aria-pressed="' + state.strong + '"')}
-      ${option('listen', 'sound', 'Проверить голос', 'Русская озвучка навигатора', false)}
+    </div>
+    <div class="voice-settings">
+      <strong>Озвучка</strong>
+      <div class="voice-options" role="group" aria-label="Стиль голоса">
+        ${voiceStyles.map((style, index) => `<button type="button" class="voice-option" data-action="voice-style"
+          data-index="${index}" aria-pressed="${style.id === state.voiceStyle}">${style.label}</button>`).join('')}
+      </div>
+      ${state.voices.length ? `<label class="system-voice"><span>Голос устройства</span>
+        <select id="system-voice"><option value="">Автоматически</option>
+          ${state.voices.map(voice => `<option value="${escape(voice.voiceURI)}" ${voice.voiceURI === state.voiceURI ? 'selected' : ''}>${escape(voice.name)}</option>`).join('')}
+        </select></label>` : ''}
+      ${option('listen', 'sound', 'Проверить голос', '', false)}
     </div>
     ${option('install', 'help', 'Установить приложение', 'На экран «Домой»', false)}
   `
@@ -212,11 +224,22 @@ function category(state) {
     + actionButton('category-refresh', 'locate', 'Искать в этой области', 'secondary-button')
 }
 
+function maneuverList(nav) {
+  const steps = nav.route.legs.flatMap(leg => leg.steps).filter(step => step.duration > 0 || step.maneuver.type === 'arrive')
+  const index = nav.sample?.finished ? steps.length - 1 : nav.sample?.index || 0
+  return header('По шагам') + '<ol class="maneuver-list">' + steps.slice(index).map(step => {
+    const [instruction, symbol] = describe(step)
+    return `<li><span class="option-icon">${icon(symbol)}</span>
+      <div><strong>${instruction}</strong>${step.name ? '<small>' + escape(step.name) + '</small>' : ''}</div>
+      ${step.distance > 0 ? '<small>' + formatDistance(step.distance) + '</small>' : ''}</li>`
+  }).join('') + '</ol>'
+}
+
 export function view(state) {
   switch (state.view) {
     case 'home': return home()
     case 'search': return search(state)
-    case 'place': return placePanel(state.place, state.bookmarks.some(place => place.id === state.place.id))
+    case 'place': return placePanel(state.place, state.bookmarks.some(place => place.id === state.place.id), !state.nav)
     case 'route': return routePanel(state)
     case 'pick': return header('Точка на карте', false, 'close-pick') + status('Коснитесь карты для выбора точки') + actionButton('pick-center', 'locate', 'Выбрать центр карты', 'primary')
     case 'category': return category(state)
@@ -224,6 +247,7 @@ export function view(state) {
     case 'bookmarks': return header('Закладки') + '<div class="panel-list">'
       + (state.bookmarks.length ? listPlaces(state.bookmarks, 'bookmark') : status('Здесь будут ваши места', 'Откройте карточку места и нажмите на значок закладки.')) + '</div>'
     case 'profile': return settings(state)
+    case 'steps': return maneuverList(state.nav)
     case 'install': return header('Установка приложения') + status('На iPhone', 'Откройте приложение в Safari. Нажмите «Поделиться», затем «На экран “Домой”» и «Добавить».')
       + status('На других устройствах', 'Выберите установку приложения в меню браузера, если она доступна.')
     case 'layers': return header('Слои карты') + `
@@ -260,26 +284,49 @@ export function view(state) {
 }
 
 export function navFrame(state) {
+  const shortcuts = [
+    ['nav-search', 'search', 'Поиск'],
+    ['nav-fuel', 'fuel', 'АЗС'],
+    ['nav-bookmarks', 'save', 'Закладки'],
+    ['nav-profile', 'sliders', 'Настройки'],
+  ]
   return `
     <div class="nav-top">
-      <div class="nav-mode">${badge('GPS')}<span>Навигация по геопозиции</span></div>
       <div class="maneuver">
+        <div class="nav-mode">${badge('GPS')}<span class="visually-hidden">Навигация по геопозиции</span></div>
         <div id="maneuver-icon" class="maneuver-icon"></div>
         <div class="maneuver-copy"><strong id="maneuver-distance"></strong><span id="maneuver-street"></span><small id="maneuver-label"></small></div>
       </div>
       ${actionButton('gps-retry', 'locate', 'Повторить GPS', 'gps-retry', 'id="gps-retry" hidden')}
     </div>
-    <div class="nav-buttons">
+    <div class="nav-tools">
+      ${iconButton('nav-layers', 'layers', 'Слои карты', 'map-button')}
+      ${iconButton('nav-parking', 'parking', 'Парковки рядом', 'map-button')}
       ${iconButton('nav-mute', state.muted ? 'muted' : 'sound', state.muted ? 'Включить звук' : 'Выключить звук', 'map-button', 'aria-pressed="' + state.muted + '"')}
-      ${iconButton('nav-overview', state.overview ? 'nav' : 'overview', state.overview ? 'Вернуться к движению' : 'Обзор маршрута', 'map-button', 'aria-pressed="' + state.overview + '"')}
+    </div>
+    <div class="nav-zoom">
+      ${iconButton('nav-plus', 'plus', 'Приблизить', 'map-button')}
+      ${iconButton('nav-minus', 'minus', 'Отдалить', 'map-button')}
     </div>
     <div class="nav-bottom">
+      <div class="nav-quick">
+        ${actionButton('nav-steps', 'list', 'По шагам', 'nav-steps')}
+        ${iconButton('nav-north', 'compass', 'Север сверху', 'map-button nav-orient', 'aria-pressed="' + state.nav.north + '"')}
+        ${iconButton('nav-recenter', 'locate', 'К моей геопозиции', 'map-button nav-orient')}
+      </div>
       <div id="nav-caption" class="nav-caption" aria-live="off"></div>
       <div class="nav-summary">
-        <div class="nav-stat"><strong id="nav-time"></strong><span>в пути</span></div>
-        <div class="nav-stat"><strong id="nav-distance"></strong><span>осталось</span></div>
-        <div class="nav-stat"><strong id="nav-arrival"></strong><span>прибытие</span></div>
+        ${iconButton('nav-overview', state.overview ? 'nav' : 'overview', state.overview ? 'Вернуться к движению' : 'Обзор маршрута', 'map-button summary-button', 'aria-pressed="' + state.overview + '"')}
+        <div class="nav-readout">
+          <div class="nav-stat"><strong id="nav-distance"></strong><span>осталось</span></div>
+          <div class="nav-stat"><strong id="nav-arrival"></strong><span>прибытие</span></div>
+          <div class="nav-stat"><strong id="nav-time"></strong><span>в пути</span></div>
+          <progress id="nav-progress" max="1" value="0" aria-label="Пройденная доля маршрута"></progress>
+        </div>
         ${iconButton('nav-end', 'close', 'Завершить маршрут', 'finish-button')}
+      </div>
+      <div class="nav-dock" role="group" aria-label="Инструменты навигации">
+        ${shortcuts.map(([action, symbol, label]) => `<button type="button" data-action="${action}">${icon(symbol)}<span>${label}</span></button>`).join('')}
       </div>
     </div>`
 }

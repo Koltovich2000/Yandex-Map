@@ -96,6 +96,9 @@ export function createMap(element, callbacks, initialTheme) {
   let markers = []
   let gpsMarker
   let carMarker
+  let maneuverMarker
+  let navigating = false
+  let followZoom = 16.4
   let theme = initialTheme
   const desktop = matchMedia('(min-width: 760px)')
   const map = new Map({
@@ -124,6 +127,11 @@ export function createMap(element, callbacks, initialTheme) {
     for (const id of ['journey-casing', 'journey-main']) map.setFilter(id, ['==', ['get', 'id'], activeRoute])
   }
 
+  function routeColors() {
+    if (navigating) return ['#103933', theme === 'dark' ? '#54e3b3' : '#008765']
+    return theme === 'dark' ? ['#191919', '#f0f0f0'] : ['#f5f5f5', '#303030']
+  }
+
   map.on('style.load', () => {
     const label = map.getStyle().layers.find(layer => layer.type === 'symbol')?.id
     map.addLayer({
@@ -134,10 +142,11 @@ export function createMap(element, callbacks, initialTheme) {
         'line-color': ['match', ['get', 'class'], 'motorway', '#eeeeee', 'trunk', '#aaaaaa', '#666666'] },
     }, label)
     map.addSource('journey', { type: 'geojson', data: geojson([]) })
+    const [casing, main] = routeColors()
     for (const layer of [
       ['journey-alt', theme === 'dark' ? '#9a9a9a' : '#808080', 5],
-      ['journey-casing', theme === 'dark' ? '#191919' : '#f5f5f5', 10],
-      ['journey-main', theme === 'dark' ? '#f0f0f0' : '#303030', 6.5],
+      ['journey-casing', casing, 10],
+      ['journey-main', main, 6.5],
     ]) {
       map.addLayer({ id: layer[0], type: 'line', source: 'journey',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
@@ -191,7 +200,11 @@ export function createMap(element, callbacks, initialTheme) {
   }
 
   return {
-    zoom: delta => map.easeTo({ zoom: map.getZoom() + delta, duration: 240 }),
+    zoom(delta, keepFollowing = false) {
+      const zoom = Math.max(map.getMinZoom(), Math.min(map.getMaxZoom(), map.getZoom() + delta))
+      if (keepFollowing) followZoom = zoom
+      map.easeTo({ zoom, duration: 240 })
+    },
     center: () => map.getCenter().toArray(),
     north: () => map.easeTo({ bearing: 0, pitch: 0 }),
     setTheme(next) {
@@ -228,23 +241,55 @@ export function createMap(element, callbacks, initialTheme) {
       if (fit) requestAnimationFrame(() => boundsFor(items.flatMap(route => route.geometry.coordinates), 15.7))
     },
     overview(route) {
-      boundsFor(route.geometry.coordinates, 16, 110)
+      boundsFor(route.geometry.coordinates, 16, 180)
     },
-    follow(point, bearing, moveCamera, snap = false) {
+    setNavigation(value) {
+      if (navigating === value) return
+      navigating = value
+      if (value) followZoom = 16.4
+      if (map.getLayer('journey-main')) {
+        const [casing, main] = routeColors()
+        map.setPaintProperty('journey-casing', 'line-color', casing)
+        map.setPaintProperty('journey-main', 'line-color', main)
+      }
+    },
+    setManeuver(step, symbol) {
+      if (!step?.maneuver.location) {
+        maneuverMarker?.remove()
+        maneuverMarker = null
+        return
+      }
+      if (!maneuverMarker) {
+        const element = document.createElement('div')
+        element.className = 'next-turn-marker'
+        element.setAttribute('aria-hidden', 'true')
+        maneuverMarker = new Marker({ element, rotationAlignment: 'map', pitchAlignment: 'viewport' })
+          .setLngLat(step.maneuver.location).addTo(map)
+      }
+      const element = maneuverMarker.getElement()
+      if (element.dataset.symbol !== symbol) {
+        element.dataset.symbol = symbol
+        element.innerHTML = icon(symbol)
+      }
+      maneuverMarker.setLngLat(step.maneuver.location).setRotation(step.maneuver.bearing_before || 0)
+    },
+    follow(point, bearing, { moveCamera = true, snap = false, north = false } = {}) {
       if (!carMarker) {
         const element = document.createElement('div')
         element.className = 'car-marker'
         element.setAttribute('aria-label', 'Текущая геопозиция')
-        element.innerHTML = icon('straight')
+        element.innerHTML = '<span class="car-glyph"></span>'
         carMarker = new Marker({ element, rotationAlignment: 'map', pitchAlignment: 'viewport' }).setLngLat(point).addTo(map)
       }
       carMarker.setLngLat(point).setRotation(bearing)
-      if (moveCamera) map.easeTo({ center: point, bearing, zoom: 16.4, pitch: 28, duration: snap ? 450 : 245,
-        offset: [0, Math.min(112, element.clientHeight * .125)] })
+      if (moveCamera) map.easeTo({ center: point, bearing: north ? 0 : bearing, zoom: followZoom,
+        pitch: north ? 0 : 32, duration: snap ? 450 : 245, offset: [0, Math.min(97, element.clientHeight * .115)] })
     },
     end() {
       carMarker?.remove()
       carMarker = null
+      maneuverMarker?.remove()
+      maneuverMarker = null
       map.stop()
       map.easeTo({ bearing: 0, pitch: 0, duration: 350 })
     },
