@@ -234,7 +234,7 @@ export function createMap(element, callbacks, initialTheme) {
       if (!carMarker) {
         const element = document.createElement('div')
         element.className = 'car-marker'
-        element.setAttribute('aria-label', 'Автомобиль в симуляции')
+        element.setAttribute('aria-label', 'Текущая геопозиция')
         element.innerHTML = icon('straight')
         carMarker = new Marker({ element, rotationAlignment: 'map', pitchAlignment: 'viewport' }).setLngLat(point).addTo(map)
       }

@@ -6,7 +6,7 @@ export function metersBetween(a, b) {
   return 12742000 * Math.asin(Math.sqrt(Math.min(1, hav)))
 }
 
-function bearingBetween(from, to) {
+export function bearingBetween(from, to) {
   const delta = (to[0] - from[0]) * radians
   const a = from[1] * radians
   const b = to[1] * radians
@@ -29,22 +29,7 @@ export function makeJourney(route) {
   return { stages, active, duration: time, distance }
 }
 
-function positionAt(stage, ratio) {
-  const { points, lengths } = stage
-  const total = lengths.at(-1)
-  if (points.length < 2 || total === 0) return { point: points[0] || stage.step.maneuver.location, bearing: stage.step.maneuver.bearing_after }
-  const current = total * ratio
-  let right = lengths.findIndex((length, index) => index > 0 && length >= current && length > lengths[index - 1])
-  if (right < 0) right = lengths.length - 1
-  const from = points[right - 1]
-  const to = points[right]
-  const fraction = Math.max(0, (current - lengths[right - 1]) / (lengths[right] - lengths[right - 1] || 1))
-  const point = [from[0] + (to[0] - from[0]) * fraction, from[1] + (to[1] - from[1]) * fraction]
-  const look = lengths.findIndex(length => length >= current + 13)
-  return { point, bearing: bearingBetween(from, look > right ? points[look] : to) }
-}
-
-export function sampleJourney(journey, elapsed) {
+export function routeProgress(journey, elapsed) {
   const { active, stages, distance, duration } = journey
   const finished = elapsed >= duration
   if (!active.length) return null
@@ -54,14 +39,11 @@ export function sampleJourney(journey, elapsed) {
   const next = active[index + 1]?.step || stages.at(-1).step
   const toManeuver = stage.step.distance * (1 - ratio)
   return {
-    ...positionAt(stage, ratio),
-    current: stage.step,
     next,
     index,
     toManeuver,
     remaining: Math.max(0, distance - stage.distance - stage.step.distance * ratio),
     time: Math.max(0, duration - elapsed),
-    finished,
   }
 }
 

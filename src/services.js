@@ -50,8 +50,6 @@ export const recommendations = [
     photoSource: 'https://commons.wikimedia.org/wiki/File:Moscow_-_2026_-_Facade_of_the_Bolshoi_Theatre.jpg' },
 ]
 
-export const rehearsalStart = { id: 'rehearsal-start', name: 'Музей Москвы', detail: 'Зубовский бульвар, 2', point: [37.59354, 55.73616] }
-
 async function request(url, signal) {
   const timeout = AbortSignal.timeout(11000)
   const response = await fetch(url, { signal: signal ? AbortSignal.any([signal, timeout]) : timeout })

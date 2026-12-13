@@ -1,5 +1,5 @@
-const CACHE = "povorot-shell-492642dd1843"
-const SHELL = ["./","./index.html","./assets/index-D7QoZQn6.js","./assets/map-Btmu4FXW.js","./assets/index-C1CDdRob.css","./assets/map-Do8bDHir.css","./assets/maplibre-gl-worker-C6xj8iGO.js","./apple-touch-icon.png","./icon-192.png","./icon-512.png","./licenses/lucide.txt","./licenses/maplibre-gl.txt","./licenses/openfreemap-liberty.txt","./manifest.webmanifest","./photos/bolshoi.jpg","./photos/danilovsky.jpg","./photos/gorky.jpg","./photos/market.jpg","./photos/moscow-city.jpg","./photos/tretyakov.jpg","./photos/vdnh.jpg","./photos/zaryadye.jpg"]
+const CACHE = "povorot-shell-b11d83089c4d"
+const SHELL = ["./","./index.html","./assets/index-DGmbGgDw.js","./assets/map-Bn3nCOea.js","./assets/index-B036TyFd.css","./assets/map-Do8bDHir.css","./assets/maplibre-gl-worker-C6xj8iGO.js","./apple-touch-icon.png","./icon-192.png","./icon-512.png","./licenses/lucide.txt","./licenses/maplibre-gl.txt","./licenses/openfreemap-liberty.txt","./manifest.webmanifest","./photos/bolshoi.jpg","./photos/danilovsky.jpg","./photos/gorky.jpg","./photos/market.jpg","./photos/moscow-city.jpg","./photos/tretyakov.jpg","./photos/vdnh.jpg","./photos/zaryadye.jpg"]
 const local = path => new URL(path, self.registration.scope).href
 const cachedURLs = new Set(SHELL.map(local))
 

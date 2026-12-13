@@ -1,7 +1,8 @@
 import './app.css'
 import { icon } from './icons.js'
-import { collections, getPhoto, getWeather, inMoscow, loadRoutes, MOSCOW, rehearsalStart, recommendations, searchPlaces } from './services.js'
-import { arrivalTime, createVoice, describe, formatDistance, formatTime, makeJourney, metersBetween, sampleJourney, spokenCue } from './navigation.js'
+import { collections, getPhoto, getWeather, inMoscow, loadRoutes, MOSCOW, recommendations, searchPlaces } from './services.js'
+import { arrivalTime, bearingBetween, createVoice, describe, formatDistance, formatTime, makeJourney, metersBetween, spokenCue } from './navigation.js'
+import { maxNavigationAccuracy, trackJourney } from './live-navigation.js'
 import { navFrame, searchResults, tabBar, toolbar, view } from './views.js'
 
 const get = id => document.getElementById(id)
@@ -30,7 +31,7 @@ function persist(key, value) {
 const blankTrip = kind => ({ kind, start: null, end: null, routes: [], selected: 0, loading: false, error: '' })
 const state = {
   view: 'home', expanded: false, theme: stored('theme', 'dark'), strong: stored('strong', true),
-  speed: stored('speed', 8), bookmarks: stored('bookmarks', []), history: stored('history', []),
+  bookmarks: stored('bookmarks', []), history: stored('history', []),
   muted: stored('muted', false), overview: false, traffic: false,
   bearing: 0, weather: null, weatherLoading: true, gps: null, gpsFollowing: false,
   place: null, search: null, category: null, trip: blankTrip('car'), nav: null,
@@ -42,7 +43,6 @@ let tileTimeout
 let toastTimeout
 let queryTimeout
 let gpsWatch
-let navFrameId
 let keepAwake
 let recognition
 let pendingInstall
@@ -328,10 +328,17 @@ function selectRoute(id) {
   renderTrip()
 }
 
-function gpsError(error) {
-  const message = error.code === 1 ? 'Разрешите геолокацию в настройках браузера.'
+function gpsErrorMessage(error) {
+  return error.code === 1 ? 'Разрешите геолокацию в настройках браузера.'
     : error.code === 3 ? 'GPS не ответил вовремя. Попробуйте ещё раз.' : 'Геолокация сейчас недоступна.'
-  notice(message)
+}
+
+const gpsError = error => notice(gpsErrorMessage(error))
+
+function stopMapGpsWatch() {
+  if (gpsWatch === undefined) return
+  navigator.geolocation.clearWatch(gpsWatch)
+  gpsWatch = undefined
 }
 
 function locate(asStart = false) {
@@ -341,9 +348,10 @@ function locate(asStart = false) {
   }
   if (asStart) {
     const trip = state.trip
+    const view = state.view
     const search = state.search
     navigator.geolocation.getCurrentPosition(position => {
-      if (trip !== state.trip || state.view !== 'search' || search !== state.search) return
+      if (state.nav || trip !== state.trip || state.view !== view || (view === 'search' && search !== state.search)) return
       const place = acceptPosition(position, false)
       if (!inMoscow(place.point)) {
         notice('Выберите начальную точку в Москве или области.')
@@ -360,10 +368,7 @@ function locate(asStart = false) {
   if (gpsWatch !== undefined) return
   gpsWatch = navigator.geolocation.watchPosition(position => acceptPosition(position, state.gpsFollowing && !state.nav), error => {
     state.gpsFollowing = false
-    if (error.code === 1 && gpsWatch !== undefined) {
-      navigator.geolocation.clearWatch(gpsWatch)
-      gpsWatch = undefined
-    }
+    if (error.code === 1) stopMapGpsWatch()
     renderToolbar()
     gpsError(error)
   }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 8000 })
@@ -466,28 +471,36 @@ async function lockScreen() {
 function startNavigation() {
   const route = state.trip.routes.find(item => item.id === state.trip.selected)
   if (!route) return
+  if (!navigator.geolocation || !window.isSecureContext) {
+    notice('Откройте приложение через HTTPS, чтобы использовать GPS.')
+    return
+  }
   const journey = makeJourney(route)
-  const sample = sampleJourney(journey, 0)
-  if (!sample) return notice('В этом маршруте нет данных для симуляции.')
+  if (!journey.active.length) return notice('Маршрут недоступен для навигации.')
   state.overview = false
-  state.nav = { route, journey, sample, eta: arrivalTime(route.duration), previous: performance.now(),
-    elapsed: 0, captionAt: 0, lastCamera: 0, lastPaint: 0, cue: '', finished: false }
+  const nav = {
+    route, track: trackJourney(journey), sample: null, fix: null, status: 'Определяем геопозицию…',
+    detail: '', retryGPS: false, finished: false, cue: '', cueAt: performance.now(),
+    offRouteFix: null, rerouting: false, nextRerouteAt: 0,
+  }
+  state.nav = nav
   stopGpsFollow()
+  stopMapGpsWatch()
   map?.clearGPS()
   render()
   map?.showRoutes([route], route.id)
   updatePins()
   paintNavFrame()
-  sayCue(sample.current, 0, true)
+  speak('Навигация по GPS.', true)
+  watchNavigationGPS(nav)
   void lockScreen()
-  navFrameId = requestAnimationFrame(tick)
 }
 
 function paintNavFrame() {
   const lastCaption = get('nav-caption')?.textContent || ''
   navigation.innerHTML = navFrame(state)
   get('nav-caption').textContent = lastCaption
-  paintProgress(state.nav.sample)
+  paintProgress()
 }
 
 function label(id, value) {
@@ -495,54 +508,173 @@ function label(id, value) {
   if (element.textContent !== value) element.textContent = value
 }
 
-function paintProgress(sample) {
-  const next = sample.finished ? { maneuver: { type: 'arrive' } } : sample.next
-  const [instruction, symbol] = describe(next)
+function paintProgress() {
+  const { sample, status, detail, retryGPS } = state.nav
+  const progress = status ? null : sample
+  const next = progress?.finished ? { maneuver: { type: 'arrive' } } : progress?.next
+  const [instruction, symbol] = next ? describe(next) : ['', 'locate']
   const maneuverIcon = get('maneuver-icon')
   if (maneuverIcon.dataset.icon !== symbol) {
     maneuverIcon.dataset.icon = symbol
     maneuverIcon.innerHTML = icon(symbol)
   }
-  label('maneuver-distance', sample.finished ? 'Вы на месте' : formatDistance(sample.toManeuver))
-  label('maneuver-street', sample.finished ? state.trip.end.name : next.name || instruction)
-  label('maneuver-label', next.name && !sample.finished ? instruction : '')
-  label('nav-time', formatTime(sample.time))
-  label('nav-distance', formatDistance(sample.remaining))
-  label('nav-arrival', state.nav.eta)
+  label('maneuver-distance', progress ? (progress.finished ? 'Вы на месте' : formatDistance(progress.toManeuver)) : status)
+  label('maneuver-street', progress?.finished ? state.trip.end.name : next?.name || instruction)
+  label('maneuver-label', progress ? (next.name && !progress.finished ? instruction : '') : detail)
+  label('nav-time', progress ? formatTime(progress.time) : '—')
+  label('nav-distance', progress ? formatDistance(progress.remaining) : '—')
+  label('nav-arrival', progress ? arrivalTime(progress.time) : '—')
+  get('gps-retry').hidden = !retryGPS
 }
 
-function tick(now) {
-  const nav = state.nav
-  if (!nav || nav.finished) return
-  nav.elapsed += Math.min(.09, (now - nav.previous) / 1000) * state.speed
-  nav.previous = now
-  const sample = sampleJourney(nav.journey, nav.elapsed)
-  nav.sample = sample
-  const camera = !state.overview && now - nav.lastCamera >= 165
-  map?.follow(sample.point, sample.bearing, camera, nav.lastCamera === 0)
-  if (camera) nav.lastCamera = now
-  if (now - nav.lastPaint > 140 || sample.finished) {
-    paintProgress(sample)
-    nav.lastPaint = now
+function stopNavigationGPS(nav) {
+  if (nav.watch === undefined) return
+  navigator.geolocation.clearWatch(nav.watch)
+  nav.watch = undefined
+}
+
+function watchNavigationGPS(nav) {
+  stopNavigationGPS(nav)
+  nav.status = 'Определяем геопозицию…'
+  nav.detail = ''
+  nav.retryGPS = false
+  paintProgress()
+  try {
+    nav.watch = navigator.geolocation.watchPosition(position => updateNavigationPosition(nav, position),
+      error => navigationGPSError(nav, error), { enableHighAccuracy: true, maximumAge: 0, timeout: 12000 })
+  } catch {
+    navigationGPSError(nav, { code: 2 })
   }
+}
+
+function navigationGPSError(nav, error) {
+  if (state.nav !== nav || nav.finished) return
+  if (error.code === 1) stopNavigationGPS(nav)
+  cancelSpeech()
+  nav.status = error.code === 1 ? 'Нет доступа к GPS' : 'Ждём сигнал GPS'
+  nav.detail = gpsErrorMessage(error)
+  nav.retryGPS = true
+  paintProgress()
+}
+
+function updateNavigationPosition(nav, position) {
+  if (state.nav !== nav || nav.finished) return
+  const { accuracy, heading, latitude, longitude } = position.coords
+  if (![accuracy, latitude, longitude].every(Number.isFinite) || accuracy < 0) return
+  const previous = nav.fix
+  const timestamp = position.timestamp
+  if (previous && timestamp < previous.timestamp) return
+  const { point } = acceptPosition(position, false)
+  const moved = previous && metersBetween(previous.point, point) >= Math.max(8, accuracy * .65, previous.accuracy * .65)
+  const bearing = Number.isFinite(heading) ? heading
+    : moved ? bearingBetween(previous.point, point)
+      : previous?.bearing ?? nav.route.legs[0].steps[0].maneuver.bearing_after ?? 0
+  nav.fix = { point, accuracy, timestamp, bearing }
+  nav.retryGPS = false
+  map?.follow(point, bearing, !state.overview, !previous)
+  if (accuracy > maxNavigationAccuracy) {
+    nav.status = 'Низкая точность GPS'
+    nav.detail = 'Ожидаем более точные координаты.'
+    paintProgress()
+    return
+  }
+  updateRouteProgress(nav, nav.fix)
+}
+
+function updateRouteProgress(nav, fix) {
+  const sample = nav.track(fix.point, fix.accuracy, fix.timestamp)
+  if (!sample) {
+    updateOffRoute(nav, fix)
+    return
+  }
+  if (nav.rerouting) requests.reroute?.abort()
+  nav.rerouting = false
+  nav.offRouteFix = null
+  nav.status = ''
+  nav.detail = ''
+  nav.sample = sample
+  paintProgress()
   if (sample.finished) {
     nav.finished = true
+    stopNavigationGPS(nav)
     sayCue({ maneuver: { type: 'arrive' } }, 0, true)
     void keepAwake?.release()
     return
   }
+  maybeSpeakManeuver(nav, sample)
+}
+
+function maybeSpeakManeuver(nav, sample) {
+  const now = performance.now()
   const cueRange = sample.toManeuver <= 50 ? 50 : sample.toManeuver <= 170 ? 170 : sample.toManeuver <= 500 ? 500 : 0
   const key = sample.index + '-' + cueRange
-  if (cueRange && key !== nav.cue && now - nav.captionAt > 2850 && !window.speechSynthesis?.speaking) {
+  if (cueRange && key !== nav.cue && now - nav.cueAt > 2200 && (state.muted || !window.speechSynthesis?.speaking)) {
     nav.cue = key
-    nav.captionAt = now
+    nav.cueAt = now
     sayCue(sample.next, Math.max(10, sample.toManeuver))
   }
-  navFrameId = requestAnimationFrame(tick)
+}
+
+function updateOffRoute(nav, fix) {
+  if (nav.rerouting) {
+    nav.status = 'Перестраиваем маршрут…'
+    nav.detail = 'Старт от вашей геопозиции.'
+    paintProgress()
+    return
+  }
+  if (!nav.offRouteFix) {
+    nav.offRouteFix = fix
+    cancelSpeech()
+    get('nav-caption').textContent = ''
+  }
+  const first = nav.offRouteFix
+  const moved = metersBetween(first.point, fix.point) > 40
+  const confirmed = !nav.sample || fix.timestamp - first.timestamp >= 3500 || moved
+  if (confirmed && performance.now() >= nav.nextRerouteAt) {
+    void rerouteFromGPS(nav, fix)
+    return
+  }
+  nav.status = 'Вне маршрута'
+  nav.detail = 'Проверяем положение по GPS.'
+  paintProgress()
+}
+
+async function rerouteFromGPS(nav, fix) {
+  const request = controller('reroute')
+  nav.rerouting = true
+  nav.nextRerouteAt = performance.now() + 15000
+  nav.status = 'Перестраиваем маршрут…'
+  nav.detail = 'Старт от вашей геопозиции.'
+  paintProgress()
+  try {
+    const [route] = await loadRoutes(fix, state.trip.end, request.signal)
+    if (request.signal.aborted || state.nav !== nav) return
+    if (!route) throw new Error('Вариант маршрута не найден')
+    nav.track = trackJourney(makeJourney(route))
+    nav.route = route
+    nav.sample = null
+    nav.offRouteFix = null
+    nav.rerouting = false
+    nav.cue = ''
+    nav.cueAt = performance.now()
+    map?.showRoutes([route], route.id)
+    if (state.overview) map?.overview(route)
+    if (!nav.retryGPS && nav.fix.accuracy <= maxNavigationAccuracy) {
+      speak(decorate('', 'Маршрут перестроен', '', state.strong), true)
+      updateRouteProgress(nav, nav.fix)
+    }
+  } catch {
+    if (request.signal.aborted || state.nav !== nav) return
+    nav.rerouting = false
+    nav.status = 'Маршрут недоступен'
+    nav.detail = 'Следующая попытка при обновлении GPS.'
+    paintProgress()
+  }
 }
 
 function endNavigation() {
-  cancelAnimationFrame(navFrameId)
+  stopNavigationGPS(state.nav)
+  requests.reroute?.abort()
   cancelSpeech()
   void keepAwake?.release()
   keepAwake = undefined
@@ -558,7 +690,7 @@ function toggleOverview() {
   paintNavFrame()
   const nav = state.nav
   if (state.overview) map?.overview(nav.route)
-  else map?.follow(nav.sample.point, nav.sample.bearing, true, true)
+  else if (nav.fix) map?.follow(nav.fix.point, nav.fix.bearing, true, true)
 }
 
 async function updateWeather() {
@@ -633,7 +765,6 @@ const actions = {
   'theme-light': () => changeTheme('light'),
   'toggle-strong': () => { state.strong = !state.strong; persist('strong', state.strong); render() },
   listen: () => speak(decorate('Через триста метров', 'Поверните направо', '', state.strong), true),
-  speed: value => { state.speed = value; persist('speed', value); render() },
   install,
   'route-retry': recalculate,
   'close-route': cancelTrip,
@@ -642,24 +773,23 @@ const actions = {
   pick: () => { pickField = state.search.field; get('query')?.blur(); changeView('pick') },
   'pick-center': () => pick(map?.center() || MOSCOW),
   'start-gps': () => locate(true),
+  'route-gps': () => locate(true),
   swap: () => {
     const { start, end } = state.trip
     state.trip.start = end
     state.trip.end = start
     void recalculate()
   },
-  rehearsal: () => {
-    state.trip.start = rehearsalStart
-    state.trip.end = recommendations[1]
-    void recalculate()
-  },
   go: startNavigation,
+  'gps-retry': () => watchNavigationGPS(state.nav),
   'nav-mute': () => {
     state.muted = !state.muted
     persist('muted', state.muted)
     if (state.muted) cancelSpeech()
-    else sayCue(state.nav.sample.finished ? { maneuver: { type: 'arrive' } } : state.nav.sample.next,
-      state.nav.sample.finished ? 0 : state.nav.sample.toManeuver, true)
+    else if (state.nav.sample && !state.nav.status) {
+      const { sample } = state.nav
+      sayCue(sample.finished ? { maneuver: { type: 'arrive' } } : sample.next, sample.finished ? 0 : sample.toManeuver, true)
+    }
     paintNavFrame()
   },
   'nav-overview': toggleOverview,
@@ -776,8 +906,14 @@ async function initializeMap() {
       place: choosePlace,
     }, state.theme)
     map.setTraffic(state.traffic)
-    map.showRoutes(state.trip.routes, state.trip.selected, state.view === 'route' && state.trip.routes.length > 0)
-    if (state.gps && !state.nav) map.setGPS(state.gps.point, state.gpsFollowing)
+    if (state.nav) {
+      map.showRoutes([state.nav.route], state.nav.route.id)
+      const fix = state.nav.fix
+      if (fix) map.follow(fix.point, fix.bearing, !state.overview, true)
+    } else {
+      map.showRoutes(state.trip.routes, state.trip.selected, state.view === 'route' && state.trip.routes.length > 0)
+      if (state.gps) map.setGPS(state.gps.point, state.gpsFollowing)
+    }
     updatePins()
     tileTimeout = setTimeout(() => {
       if (!tilesReady && navigator.onLine) mapNotice('Карта не загрузилась. Проверьте подключение и обновите страницу.')

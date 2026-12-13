@@ -167,7 +167,7 @@ function routePanel(state) {
   const time = active ? formatTime(active.duration) : ''
   const fare = active ? (180 + Math.round((active.distance / 1000 * 24 + active.duration / 60 * 6) / 10) * 10) + ' ₽' : ''
   return header(taxi ? 'Такси' : 'Маршрут', taxi, 'close-route')
-    + (taxi ? '<p class="panel-description">Репетиция поездки с примерным расчётом стоимости.</p>' : '')
+    + (taxi ? '<p class="panel-description">Примерный расчёт стоимости поездки.</p>' : '')
     + `<div class="route-fields">
       <div>
         <button type="button" data-action="route-start"><span class="endpoint-dot"></span><span>${escape(start?.name || 'Откуда')}</span>${icon('next')}</button>
@@ -185,22 +185,18 @@ function routePanel(state) {
         </button>`).join('')}
       </div>
       <div class="route-meta">${icon('clock')} Прибытие в ${arrivalTime(active.duration)}${taxi ? ' · ' + fare + ' (демо)' : ''}</div>
-      <div class="panel-actions">${actionButton('go', 'nav', taxi ? 'Запустить симуляцию' : 'Поехали', 'primary')}</div>
-    ` : !loading && !error ? '<div class="panel-actions">' + actionButton('rehearsal', 'route', 'Маршрут для репетиции', 'secondary-button') + '</div>' : '')
-    + '<p class="fine-print">Постановочная симуляция. Только для съёмки.</p>'
+      ${taxi ? '' : '<div class="panel-actions">' + actionButton('go', 'nav', 'Поехали', 'primary') + '</div>'}
+    ` : '')
+    + (!loading && end && !start ? '<div class="panel-actions">' + actionButton('route-gps', 'locate', 'Маршрут от меня', 'primary') + '</div>' : '')
+    + (active && !taxi ? '<p class="fine-print">«Поехали» использует геопозицию устройства.</p>' : '')
 }
 
 function settings(state) {
-  return header('Профиль и настройки', true) + `
-    <p class="panel-description">Поворот — постановочный навигатор для съёмки. Не используйте его за рулём.</p>
+  return header('Профиль и настройки') + `
     <div class="panel-list">
       ${option('toggle-strong', 'sound', 'Крепкая лексика', state.strong ? 'Включена · 18+' : 'Выключена', state.strong, 'aria-pressed="' + state.strong + '"')}
       ${option('listen', 'sound', 'Проверить голос', 'Русская озвучка навигатора', false)}
     </div>
-    <div class="speed-row"><span>Скорость симуляции</span><div class="segmented">
-      ${[2, 4, 8, 16].map(speed => `<button type="button" class="${speed === state.speed ? 'active' : ''}"
-        data-action="speed" data-index="${speed}" aria-pressed="${speed === state.speed}">×${speed}</button>`).join('')}
-    </div></div>
     ${option('install', 'help', 'Установить приложение', 'На экран «Домой»', false)}
   `
 }
@@ -266,11 +262,12 @@ export function view(state) {
 export function navFrame(state) {
   return `
     <div class="nav-top">
-      <div class="nav-mode">${badge('ДЕМО')}${'<span>Симуляция маршрута</span>'}</div>
+      <div class="nav-mode">${badge('GPS')}<span>Навигация по геопозиции</span></div>
       <div class="maneuver">
         <div id="maneuver-icon" class="maneuver-icon"></div>
         <div class="maneuver-copy"><strong id="maneuver-distance"></strong><span id="maneuver-street"></span><small id="maneuver-label"></small></div>
       </div>
+      ${actionButton('gps-retry', 'locate', 'Повторить GPS', 'gps-retry', 'id="gps-retry" hidden')}
     </div>
     <div class="nav-buttons">
       ${iconButton('nav-mute', state.muted ? 'muted' : 'sound', state.muted ? 'Включить звук' : 'Выключить звук', 'map-button', 'aria-pressed="' + state.muted + '"')}

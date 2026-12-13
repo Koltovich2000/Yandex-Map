@@ -549,10 +549,6 @@ h1, h2, p, figure { margin: 0; }
 .route-option.active span { color: var(--accent); }
 .route-meta { display: flex; align-items: center; gap: 6px; font-size: 11px; color: var(--muted); }
 .route-meta svg { width: 13px; height: 13px; }
-.speed-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; justify-content: space-between; padding: 10px 3px 4px; font-size: 12px; font-weight: 650; }
-.segmented { display: flex; align-items: center; padding: 2px; gap: 2px; background: var(--surface-deep); border: 1px solid var(--edge); border-radius: 9px; }
-.segmented button { padding: 5px 7px; border-radius: 7px; color: var(--muted); font-size: 12px; }
-.segmented .active { background: var(--accent-soft); color: var(--accent); }
 .theme-options { display: flex; gap: 8px; margin-bottom: 9px; }
 .theme-options button {
   flex: 1;
@@ -632,6 +628,7 @@ h1, h2, p, figure { margin: 0; }
 .maneuver-copy span { font-size: 14px; font-weight: 680; overflow-wrap: anywhere; }
 .maneuver-copy small { color: var(--muted); font-size: 11px; }
 .maneuver-copy small:empty { display: none; }
+.gps-retry { margin-top: 6px; background: var(--overlay); color: var(--overlay-text); }
 .nav-buttons { position: absolute; right: var(--side-right); bottom: calc(152px + env(safe-area-inset-bottom)); display: grid; gap: 7px; }
 .nav-bottom { position: absolute; width: min(460px, calc(100% - var(--side) - var(--side-right))); left: var(--side); bottom: calc(22px + env(safe-area-inset-bottom)); }
 .nav-caption {
