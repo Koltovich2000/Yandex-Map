@@ -1,0 +1,794 @@
+import './app.css'
+import { icon } from './icons.js'
+import { collections, getPhoto, getWeather, inMoscow, loadRoutes, MOSCOW, rehearsalStart, recommendations, searchPlaces } from './services.js'
+import { arrivalTime, createVoice, describe, formatDistance, formatTime, makeJourney, metersBetween, sampleJourney, spokenCue } from './navigation.js'
+import { navFrame, searchResults, tabBar, toolbar, view } from './views.js'
+
+const get = id => document.getElementById(id)
+const app = get('app')
+const drawer = get('drawer')
+const drawerView = get('drawer-view')
+const grip = get('grip')
+const navigation = get('navigation')
+
+function stored(key, fallback) {
+  try {
+    return JSON.parse(localStorage.getItem('povorot.' + key)) ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+function persist(key, value) {
+  try {
+    localStorage.setItem('povorot.' + key, JSON.stringify(value))
+  } catch {
+    // The current session can continue with in-memory preferences.
+  }
+}
+
+const blankTrip = kind => ({ kind, start: null, end: null, routes: [], selected: 0, loading: false, error: '' })
+const state = {
+  view: 'home', expanded: false, theme: stored('theme', 'dark'), strong: stored('strong', true),
+  speed: stored('speed', 8), bookmarks: stored('bookmarks', []), history: stored('history', []),
+  muted: stored('muted', false), overview: false, traffic: false,
+  bearing: 0, weather: null, weatherLoading: true, gps: null, gpsFollowing: false,
+  place: null, search: null, category: null, trip: blankTrip('car'), nav: null,
+}
+const decorate = createVoice()
+const requests = {}
+let map
+let tileTimeout
+let toastTimeout
+let queryTimeout
+let gpsWatch
+let navFrameId
+let keepAwake
+let recognition
+let pendingInstall
+let activeUtterance
+let pickField = ''
+let tilesReady = false
+
+function notice(message) {
+  const toast = get('toast')
+  clearTimeout(toastTimeout)
+  toast.textContent = message
+  toast.hidden = false
+  toastTimeout = setTimeout(() => { toast.hidden = true }, 4300)
+}
+
+function controller(key) {
+  requests[key]?.abort()
+  const next = new AbortController()
+  requests[key] = next
+  return next
+}
+
+function mapNotice(message) {
+  const alert = get('map-alert')
+  alert.textContent = message
+  alert.hidden = !message
+}
+
+function renderToolbar() {
+  get('map-ui').innerHTML = toolbar(state)
+  compass(state.bearing)
+}
+
+function compass(bearing) {
+  state.bearing = bearing
+  const button = get('map-ui').querySelector('.compass')
+  if (!button) return
+  button.hidden = Math.abs(bearing) < 3
+  button.firstElementChild.style.transform = 'rotate(' + (-bearing) + 'deg)'
+}
+
+function render() {
+  document.documentElement.dataset.theme = state.theme
+  const isNav = Boolean(state.nav)
+  drawer.hidden = isNav
+  navigation.hidden = !isNav
+  get('map-ui').hidden = isNav
+  get('fix-map').hidden = !state.trip.routes.length
+  app.dataset.view = isNav ? 'navigation' : state.view
+  drawer.dataset.expanded = String(state.expanded)
+  grip.setAttribute('aria-expanded', String(state.view !== 'home' || state.expanded))
+  grip.setAttribute('aria-label', state.view !== 'home' || state.expanded ? 'Свернуть панель' : 'Развернуть панель')
+  if (isNav) return
+  drawerView.innerHTML = view(state)
+  drawerView.scrollTop = 0
+  const tripTab = state.trip.kind === 'taxi' && state.view !== 'home' && ['route', 'pick'].includes(state.view)
+  const categoryTab = state.view === 'category' && ['fuel', 'transit'].includes(state.category.key)
+  get('tabs').innerHTML = tabBar(tripTab ? 'taxi' : categoryTab ? state.category.key : 'home')
+  renderSearch()
+}
+
+function updatePins() {
+  if (!map) return
+  let markers = []
+  if (state.trip.start || state.trip.end) {
+    for (const kind of ['start', 'end']) {
+      if (state.trip[kind]) markers.push({ place: state.trip[kind], kind })
+    }
+  }
+  if (state.nav) {
+    map.setMarkers(markers.filter(marker => marker.kind === 'end'))
+    return
+  }
+  if (state.view === 'search') markers.push(...state.search.places.map(place => ({ place, kind: 'result', key: 'search' })))
+  if (state.view === 'category') markers.push(...state.category.places.map(place => ({ place, kind: 'result', key: 'category' })))
+  if (state.view === 'place') markers.push({ place: state.place, kind: 'selected', key: 'selected' })
+  if (['home', 'spots', 'layers', 'traffic', 'weather', 'profile'].includes(state.view) && !markers.length) {
+    const places = state.view === 'spots' ? recommendations : recommendations.slice(0, 2)
+    markers = places.map(place => ({ place, kind: 'editorial', key: 'editorial' }))
+  }
+  if (state.view === 'bookmarks') markers.push(...state.bookmarks.map(place => ({ place, kind: 'editorial', key: 'bookmark' })))
+  map.setMarkers(markers)
+}
+
+function changeView(next) {
+  if (state.view === 'search' && next !== 'search') {
+    clearTimeout(queryTimeout)
+    requests.search?.abort()
+    recognition?.abort()
+  }
+  if (state.view === 'category' && next !== 'category') requests.category?.abort()
+  if (state.view === 'place' && next !== 'place') requests.photo?.abort()
+  state.view = next
+  render()
+  updatePins()
+}
+
+function showHome() {
+  state.expanded = false
+  changeView('home')
+}
+
+function openSearch(field = '', query = '', focus = true) {
+  state.search = { field, query, places: [], loading: Boolean(query), error: false }
+  changeView('search')
+  if (focus) get('query')?.focus()
+  if (query) scheduleQuery(query, true)
+}
+
+function renderSearch() {
+  const target = get('search-results')
+  if (target) target.innerHTML = searchResults(state)
+}
+
+function logQuery(query) {
+  const term = query.trim()
+  if (term.length < 2) return
+  state.history = [term, ...state.history.filter(item => item.toLowerCase() !== term.toLowerCase())].slice(0, 10)
+  persist('history', state.history)
+}
+
+function scheduleQuery(query, immediate = false, log = false) {
+  const search = state.search
+  const request = controller('search')
+  clearTimeout(queryTimeout)
+  const term = query.trim()
+  search.query = query
+  search.loading = term.length >= 2
+  search.error = false
+  search.places = []
+  renderSearch()
+  updatePins()
+  if (!search.loading) return
+  if (log) logQuery(query)
+  queryTimeout = setTimeout(async () => {
+    try {
+      search.places = await searchPlaces({ query, center: map?.center() || MOSCOW, signal: request.signal })
+    } catch (error) {
+      if (request.signal.aborted) return
+      search.error = true
+    }
+    if (request.signal.aborted || state.view !== 'search' || state.search !== search) return
+    search.loading = false
+    renderSearch()
+    updatePins()
+  }, immediate ? 0 : 520)
+}
+
+async function openCategory(key) {
+  const request = controller('category')
+  const category = { key, loading: true, error: false, places: [] }
+  state.category = category
+  changeView('category')
+  try {
+    category.places = await searchPlaces({ category: key, center: map?.center() || MOSCOW, signal: request.signal })
+  } catch {
+    if (request.signal.aborted) return
+    category.error = true
+  }
+  if (request.signal.aborted || state.category !== category) return
+  category.loading = false
+  if (state.view !== 'category') return
+  render()
+  updatePins()
+}
+
+async function openPlace(place) {
+  if (!place) return
+  state.place = place
+  changeView('place')
+  requestAnimationFrame(() => { if (state.place === place && state.view === 'place') map?.showPlace(place.point) })
+  if (place.photo) return
+  const request = controller('photo')
+  try {
+    const photo = await getPhoto(place, request.signal)
+    if (!photo || request.signal.aborted || state.place !== place || state.view !== 'place') return
+    state.place = { ...place, ...photo }
+    render()
+  } catch {
+    // Available place details remain visible when an optional photo cannot load.
+  }
+}
+
+function choosePlace(place, origin) {
+  if (!place) return
+  if (origin === 'search' && state.view === 'search') {
+    logQuery(state.search.query)
+    get('query')?.blur()
+    const field = state.search.field
+    if (field) {
+      assignPoint(field, place)
+      return
+    }
+  }
+  void openPlace(place)
+}
+
+function savePlace() {
+  const place = state.place
+  const saved = state.bookmarks.some(item => item.id === place.id)
+  state.bookmarks = saved ? state.bookmarks.filter(item => item.id !== place.id) : [place, ...state.bookmarks]
+  persist('bookmarks', state.bookmarks)
+  render()
+  notice(saved ? 'Закладка удалена' : 'Добавлено в закладки')
+}
+
+function setTrip(kind, end = null) {
+  requests.route?.abort()
+  state.trip = blankTrip(kind)
+  if (end) {
+    state.trip.end = end
+    state.trip.start = state.gps && inMoscow(state.gps.point) ? state.gps : null
+  }
+  changeView('route')
+  void recalculate()
+}
+
+function assignPoint(field, place) {
+  state.trip[field] = place
+  changeView('route')
+  void recalculate()
+}
+
+function cancelTrip() {
+  requests.route?.abort()
+  state.trip = blankTrip('car')
+  map?.showRoutes([], 0)
+  showHome()
+}
+
+function renderTrip() {
+  if (state.view === 'route') render()
+  updatePins()
+  get('fix-map').hidden = !state.trip.routes.length
+}
+
+async function recalculate() {
+  const request = controller('route')
+  const trip = state.trip
+  trip.error = ''
+  trip.routes = []
+  trip.selected = 0
+  trip.loading = false
+  map?.showRoutes([], 0)
+  if (!trip.start || !trip.end) {
+    renderTrip()
+    return
+  }
+  if (metersBetween(trip.start.point, trip.end.point) < 18) {
+    trip.error = 'Укажите две разные точки.'
+    renderTrip()
+    return
+  }
+  trip.loading = true
+  renderTrip()
+  try {
+    trip.routes = await loadRoutes(trip.start, trip.end, request.signal)
+    if (!trip.routes.length) trip.error = 'Автомобильный маршрут между точками не найден.'
+  } catch {
+    if (request.signal.aborted) return
+    trip.error = 'Маршрут недоступен. Повторите запрос.'
+  }
+  if (request.signal.aborted || trip !== state.trip) return
+  trip.loading = false
+  renderTrip()
+  map?.showRoutes(trip.routes, trip.selected, trip.routes.length > 0 && state.view === 'route')
+}
+
+function pick(point) {
+  if (state.view !== 'pick') return false
+  if (!inMoscow(point)) {
+    notice('Выберите точку в Москве или Московской области')
+    return true
+  }
+  assignPoint(pickField, { id: point.join(','), name: 'Точка на карте', detail: point.slice().reverse().map(n => n.toFixed(5)).join(', '), point })
+  return true
+}
+
+function selectRoute(id) {
+  if (!state.trip.routes.some(route => route.id === id)) return
+  state.trip.selected = id
+  map?.showRoutes(state.trip.routes, id)
+  renderTrip()
+}
+
+function gpsError(error) {
+  const message = error.code === 1 ? 'Разрешите геолокацию в настройках браузера.'
+    : error.code === 3 ? 'GPS не ответил вовремя. Попробуйте ещё раз.' : 'Геолокация сейчас недоступна.'
+  notice(message)
+}
+
+function locate(asStart = false) {
+  if (!navigator.geolocation || !window.isSecureContext) {
+    notice('Для GPS откройте приложение через HTTPS.')
+    return
+  }
+  if (asStart) {
+    const trip = state.trip
+    const search = state.search
+    navigator.geolocation.getCurrentPosition(position => {
+      if (trip !== state.trip || state.view !== 'search' || search !== state.search) return
+      const place = acceptPosition(position, false)
+      if (!inMoscow(place.point)) {
+        notice('Выберите начальную точку в Москве или области.')
+        return
+      }
+      assignPoint('start', place)
+    }, gpsError, { enableHighAccuracy: true, timeout: 10000, maximumAge: 15000 })
+    return
+  }
+  state.gpsFollowing = !state.gpsFollowing
+  renderToolbar()
+  if (!state.gpsFollowing) return
+  if (state.gps) map?.setGPS(state.gps.point, true)
+  if (gpsWatch !== undefined) return
+  gpsWatch = navigator.geolocation.watchPosition(position => acceptPosition(position, state.gpsFollowing && !state.nav), error => {
+    state.gpsFollowing = false
+    if (error.code === 1 && gpsWatch !== undefined) {
+      navigator.geolocation.clearWatch(gpsWatch)
+      gpsWatch = undefined
+    }
+    renderToolbar()
+    gpsError(error)
+  }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 8000 })
+}
+
+function acceptPosition({ coords }, follow) {
+  state.gps = {
+    id: 'my-location', name: 'Моё местоположение', detail: 'GPS',
+    point: [coords.longitude, coords.latitude],
+  }
+  if (!state.nav) map?.setGPS(state.gps.point, follow)
+  return state.gps
+}
+
+function stopGpsFollow() {
+  if (!state.gpsFollowing) return
+  state.gpsFollowing = false
+  renderToolbar()
+}
+
+function cancelSpeech() {
+  window.speechSynthesis?.cancel()
+  activeUtterance = null
+}
+
+function speak(line, interrupt = false) {
+  const caption = get('nav-caption')
+  if (caption) caption.textContent = line
+  if (!window.speechSynthesis || !window.SpeechSynthesisUtterance || (state.nav && state.muted)) {
+    if (!state.nav) notice('Озвучка недоступна в этом браузере.')
+    return
+  }
+  if (window.speechSynthesis.speaking && !interrupt) return
+  if (interrupt) cancelSpeech()
+  const message = new SpeechSynthesisUtterance(line)
+  const russian = window.speechSynthesis.getVoices().filter(voice => /^ru\b/i.test(voice.lang))
+  message.lang = 'ru-RU'
+  message.voice = russian.find(voice => voice.localService) || russian[0] || null
+  message.rate = 1.03
+  message.pitch = 1
+  activeUtterance = message
+  message.onend = () => { if (activeUtterance === message) activeUtterance = null }
+  message.onerror = event => {
+    if (activeUtterance !== message || ['interrupted', 'canceled'].includes(event.error)) return
+    activeUtterance = null
+    if (!state.muted || !state.nav) notice('Русский голос недоступен. Проверьте голоса в настройках устройства.')
+  }
+  window.speechSynthesis.speak(message)
+}
+
+function sayCue(step, distance, interrupt = false) {
+  speak(decorate(...spokenCue(step, distance), state.strong), interrupt)
+}
+
+function voiceSearch() {
+  const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition
+  if (!Recognition) {
+    if (state.view !== 'search') openSearch()
+    notice('Голосовой поиск здесь недоступен. Можно ввести адрес вручную.')
+    return
+  }
+  if (state.view !== 'search') openSearch('', '', false)
+  const search = state.search
+  recognition?.abort()
+  const listener = new Recognition()
+  recognition = listener
+  listener.lang = 'ru-RU'
+  listener.interimResults = false
+  listener.onstart = () => notice('Слушаю…')
+  listener.onresult = event => {
+    if (state.view !== 'search' || state.search !== search) return
+    const transcript = event.results[0][0].transcript
+    get('query').value = transcript
+    scheduleQuery(transcript, true, true)
+  }
+  listener.onerror = event => {
+    if (recognition !== listener || event.error === 'aborted') return
+    notice(event.error === 'not-allowed' ? 'Разрешите доступ к микрофону.' : 'Речь не распознана. Попробуйте ещё раз.')
+  }
+  listener.onend = () => { if (recognition === listener) recognition = null }
+  try {
+    listener.start()
+  } catch {
+    notice('Голосовой поиск временно недоступен.')
+  }
+}
+
+async function lockScreen() {
+  const nav = state.nav
+  try {
+    if (!navigator.wakeLock || document.hidden || !nav || nav.finished) return
+    const lock = await navigator.wakeLock.request('screen')
+    if (state.nav !== nav || nav.finished) await lock.release()
+    else keepAwake = lock
+  } catch {
+    // Wake lock is optional.
+  }
+}
+
+function startNavigation() {
+  const route = state.trip.routes.find(item => item.id === state.trip.selected)
+  if (!route) return
+  const journey = makeJourney(route)
+  const sample = sampleJourney(journey, 0)
+  if (!sample) return notice('В этом маршруте нет данных для симуляции.')
+  state.overview = false
+  state.nav = { route, journey, sample, eta: arrivalTime(route.duration), previous: performance.now(),
+    elapsed: 0, captionAt: 0, lastCamera: 0, lastPaint: 0, cue: '', finished: false }
+  stopGpsFollow()
+  map?.clearGPS()
+  render()
+  map?.showRoutes([route], route.id)
+  updatePins()
+  paintNavFrame()
+  sayCue(sample.current, 0, true)
+  void lockScreen()
+  navFrameId = requestAnimationFrame(tick)
+}
+
+function paintNavFrame() {
+  const lastCaption = get('nav-caption')?.textContent || ''
+  navigation.innerHTML = navFrame(state)
+  get('nav-caption').textContent = lastCaption
+  paintProgress(state.nav.sample)
+}
+
+function label(id, value) {
+  const element = get(id)
+  if (element.textContent !== value) element.textContent = value
+}
+
+function paintProgress(sample) {
+  const next = sample.finished ? { maneuver: { type: 'arrive' } } : sample.next
+  const [instruction, symbol] = describe(next)
+  const maneuverIcon = get('maneuver-icon')
+  if (maneuverIcon.dataset.icon !== symbol) {
+    maneuverIcon.dataset.icon = symbol
+    maneuverIcon.innerHTML = icon(symbol)
+  }
+  label('maneuver-distance', sample.finished ? 'Вы на месте' : formatDistance(sample.toManeuver))
+  label('maneuver-street', sample.finished ? state.trip.end.name : next.name || instruction)
+  label('maneuver-label', next.name && !sample.finished ? instruction : '')
+  label('nav-time', formatTime(sample.time))
+  label('nav-distance', formatDistance(sample.remaining))
+  label('nav-arrival', state.nav.eta)
+}
+
+function tick(now) {
+  const nav = state.nav
+  if (!nav || nav.finished) return
+  nav.elapsed += Math.min(.09, (now - nav.previous) / 1000) * state.speed
+  nav.previous = now
+  const sample = sampleJourney(nav.journey, nav.elapsed)
+  nav.sample = sample
+  const camera = !state.overview && now - nav.lastCamera >= 165
+  map?.follow(sample.point, sample.bearing, camera, nav.lastCamera === 0)
+  if (camera) nav.lastCamera = now
+  if (now - nav.lastPaint > 140 || sample.finished) {
+    paintProgress(sample)
+    nav.lastPaint = now
+  }
+  if (sample.finished) {
+    nav.finished = true
+    sayCue({ maneuver: { type: 'arrive' } }, 0, true)
+    void keepAwake?.release()
+    return
+  }
+  const cueRange = sample.toManeuver <= 50 ? 50 : sample.toManeuver <= 170 ? 170 : sample.toManeuver <= 500 ? 500 : 0
+  const key = sample.index + '-' + cueRange
+  if (cueRange && key !== nav.cue && now - nav.captionAt > 2850 && !window.speechSynthesis?.speaking) {
+    nav.cue = key
+    nav.captionAt = now
+    sayCue(sample.next, Math.max(10, sample.toManeuver))
+  }
+  navFrameId = requestAnimationFrame(tick)
+}
+
+function endNavigation() {
+  cancelAnimationFrame(navFrameId)
+  cancelSpeech()
+  void keepAwake?.release()
+  keepAwake = undefined
+  state.nav = null
+  navigation.replaceChildren()
+  map?.end()
+  if (state.gps) map?.setGPS(state.gps.point, false)
+  cancelTrip()
+}
+
+function toggleOverview() {
+  state.overview = !state.overview
+  paintNavFrame()
+  const nav = state.nav
+  if (state.overview) map?.overview(nav.route)
+  else map?.follow(nav.sample.point, nav.sample.bearing, true, true)
+}
+
+async function updateWeather() {
+  state.weatherLoading = true
+  if (state.view === 'weather') render()
+  try {
+    state.weather = await getWeather()
+  } catch {
+    // The weather panel offers a retry when the provider is unavailable.
+  } finally {
+    state.weatherLoading = false
+    renderToolbar()
+    if (state.view === 'weather') render()
+  }
+}
+
+function install() {
+  if (!pendingInstall) {
+    changeView('install')
+    return
+  }
+  const prompt = pendingInstall
+  pendingInstall = null
+  void prompt.prompt()
+}
+
+const actions = {
+  home: () => { if (state.trip.start || state.trip.end) cancelTrip(); else showHome() },
+  close: showHome,
+  profile: () => changeView('profile'),
+  layers: () => changeView('layers'),
+  north: () => map?.north(),
+  traffic: () => changeView('traffic'),
+  weather: () => changeView('weather'),
+  'weather-retry': updateWeather,
+  plus: () => map?.zoom(1),
+  minus: () => map?.zoom(-1),
+  locate: () => locate(),
+  search: () => openSearch(),
+  'voice-search': voiceSearch,
+  bookmarks: () => changeView('bookmarks'),
+  spots: () => {
+    changeView('spots')
+    requestAnimationFrame(() => { if (state.view === 'spots') map?.showPoints(recommendations.map(place => place.point)) })
+  },
+  ai: () => changeView('ai'),
+  taxi: () => setTrip('taxi'),
+  route: () => { if (state.trip.start || state.trip.end) changeView('route'); else setTrip('car') },
+  'route-place': () => setTrip('car', state.place),
+  'route-start': () => openSearch('start'),
+  'route-end': () => openSearch('end'),
+  'close-search': () => state.search.field ? changeView('route') : showHome(),
+  'clear-history': () => { state.history = []; persist('history', []); renderSearch() },
+  'search-retry': () => scheduleQuery(state.search.query, true),
+  history: i => { get('query').value = state.history[i]; scheduleQuery(state.history[i], true) },
+  'search-result': i => choosePlace(state.search.places[i], 'search'),
+  'category-result': i => choosePlace(state.category.places[i], 'category'),
+  bookmark: i => choosePlace(state.bookmarks[i], 'bookmark'),
+  editorial: i => choosePlace(recommendations[i], 'editorial'),
+  'toggle-bookmark': savePlace,
+  food: () => openCategory('food'),
+  fuel: () => openCategory('fuel'),
+  transit: () => openCategory('transit'),
+  'category-refresh': () => openCategory(state.category.key),
+  'toggle-traffic': () => {
+    state.traffic = !state.traffic
+    map?.setTraffic(state.traffic)
+    renderToolbar()
+    render()
+  },
+  'theme-dark': () => changeTheme('dark'),
+  'theme-light': () => changeTheme('light'),
+  'toggle-strong': () => { state.strong = !state.strong; persist('strong', state.strong); render() },
+  listen: () => speak(decorate('Через триста метров', 'Поверните направо', '', state.strong), true),
+  speed: value => { state.speed = value; persist('speed', value); render() },
+  install,
+  'route-retry': recalculate,
+  'close-route': cancelTrip,
+  'select-route': selectRoute,
+  'close-pick': () => changeView('route'),
+  pick: () => { pickField = state.search.field; get('query')?.blur(); changeView('pick') },
+  'pick-center': () => pick(map?.center() || MOSCOW),
+  'start-gps': () => locate(true),
+  swap: () => {
+    const { start, end } = state.trip
+    state.trip.start = end
+    state.trip.end = start
+    void recalculate()
+  },
+  rehearsal: () => {
+    state.trip.start = rehearsalStart
+    state.trip.end = recommendations[1]
+    void recalculate()
+  },
+  go: startNavigation,
+  'nav-mute': () => {
+    state.muted = !state.muted
+    persist('muted', state.muted)
+    if (state.muted) cancelSpeech()
+    else sayCue(state.nav.sample.finished ? { maneuver: { type: 'arrive' } } : state.nav.sample.next,
+      state.nav.sample.finished ? 0 : state.nav.sample.toManeuver, true)
+    paintNavFrame()
+  },
+  'nav-overview': toggleOverview,
+  'nav-end': endNavigation,
+}
+
+function changeTheme(theme) {
+  state.theme = theme
+  persist('theme', theme)
+  map?.setTheme(theme)
+  render()
+}
+
+function toggleDrawer(expanded = !state.expanded) {
+  if (state.view === 'home') {
+    state.expanded = expanded
+    render()
+  } else if (!expanded) {
+    const dismiss = drawerView.querySelector('.close-button')
+    if (dismiss) dismiss.click()
+    else showHome()
+  }
+}
+
+let downY = 0
+let gripDrag = false
+grip.addEventListener('pointerdown', event => { downY = event.clientY; gripDrag = false; grip.setPointerCapture(event.pointerId) })
+grip.addEventListener('pointerup', event => {
+  const delta = event.clientY - downY
+  if (Math.abs(delta) > 24) {
+    gripDrag = true
+    toggleDrawer(delta < 0)
+  }
+})
+grip.addEventListener('click', () => {
+  if (!gripDrag) toggleDrawer(state.view === 'home' ? !state.expanded : false)
+  gripDrag = false
+})
+
+app.addEventListener('click', event => {
+  const button = event.target.closest('button[data-action]')
+  if (button && actions[button.dataset.action]) actions[button.dataset.action](Number(button.dataset.index))
+})
+
+app.addEventListener('input', event => {
+  if (event.target.id === 'query') scheduleQuery(event.target.value)
+})
+
+app.addEventListener('submit', event => {
+  event.preventDefault()
+  if (event.target.id === 'search-form') {
+    get('query')?.blur()
+    scheduleQuery(state.search.query, true, true)
+  }
+  if (event.target.id === 'ask-form') {
+    const question = new FormData(event.target).get('question').trim()
+    if (!question) return
+    const category = /где поесть|ресторан|кафе|пообедать/.test(question.toLowerCase()) ? 'food'
+      : /заправ|азс|топлив/.test(question.toLowerCase()) ? 'fuel'
+      : /ближайш.*метро|транспорт|станци[яию] метро рядом/.test(question.toLowerCase()) ? 'transit'
+      : /магазин.*рядом/.test(question.toLowerCase()) ? 'shop' : ''
+    if (category) void openCategory(category)
+    else openSearch('', question.replace(/^(где |найди(те)? |покажи(те)? )+/i, '').replace(/[?!.]+$/, ''), false)
+  }
+})
+
+app.addEventListener('error', event => {
+  if (event.target?.matches('img')) event.target.hidden = true
+}, true)
+
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && state.view !== 'home' && !state.nav) toggleDrawer(false)
+})
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state.nav && (!keepAwake || keepAwake.released)) void lockScreen() })
+window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); pendingInstall = event })
+window.addEventListener('offline', () => mapNotice('Вы офлайн. Для новых данных карты нужен интернет.'))
+window.addEventListener('online', () => mapNotice(''))
+window.speechSynthesis?.getVoices()
+
+render()
+renderToolbar()
+if (!navigator.onLine) mapNotice('Вы офлайн. Для новых данных карты нужен интернет.')
+new ResizeObserver(() => {
+  if (!drawer.hidden) app.style.setProperty('--drawer-height', drawer.offsetHeight + 'px')
+}).observe(drawer)
+
+function adjustKeyboardViewport() {
+  const viewport = window.visualViewport
+  const editing = document.activeElement?.matches('input') && viewport?.scale === 1
+  const keyboard = editing && document.documentElement.clientHeight - viewport.height > 100
+  app.dataset.keyboard = String(keyboard)
+  if (keyboard) app.style.setProperty('--keyboard-height', viewport.height + 'px')
+  else app.style.removeProperty('--keyboard-height')
+}
+window.visualViewport?.addEventListener('resize', adjustKeyboardViewport)
+document.addEventListener('focusin', adjustKeyboardViewport)
+document.addEventListener('focusout', () => requestAnimationFrame(adjustKeyboardViewport))
+
+async function initializeMap() {
+  try {
+    const { createMap } = await import('./map.js')
+    map = createMap(get('map'), {
+      ready: updatePins,
+      rotate: compass,
+      tiles: () => {
+        if (tilesReady) return
+        tilesReady = true
+        clearTimeout(tileTimeout)
+        if (navigator.onLine) mapNotice('')
+      },
+      drag: stopGpsFollow,
+      pick,
+      route: selectRoute,
+      place: choosePlace,
+    }, state.theme)
+    map.setTraffic(state.traffic)
+    map.showRoutes(state.trip.routes, state.trip.selected, state.view === 'route' && state.trip.routes.length > 0)
+    if (state.gps && !state.nav) map.setGPS(state.gps.point, state.gpsFollowing)
+    updatePins()
+    tileTimeout = setTimeout(() => {
+      if (!tilesReady && navigator.onLine) mapNotice('Карта не загрузилась. Проверьте подключение и обновите страницу.')
+    }, 12500)
+  } catch {
+    mapNotice('Карта недоступна. Проверьте подключение и поддержку WebGL.')
+  }
+}
+void initializeMap()
+void updateWeather()
+
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  navigator.serviceWorker.register(new URL('./sw.js', document.baseURI)).catch(error => console.warn('PWA', error))
+}
