@@ -640,7 +640,7 @@ h1, h2, p, figure { margin: 0; }
 #app[data-nav-panel="true"] .nav-bottom, #app[data-nav-panel="true"] .nav-zoom { visibility: hidden; }
 .nav-top { position: absolute; top: var(--top-inset); left: var(--side); right: calc(var(--side-right) + var(--control) + 10px); max-width: 300px; }
 .nav-mode { position: absolute; right: 7px; top: 7px; }
-.nav-mode .demo-badge { background: #92ffd628; color: #b9ffe1; font-size: 8px; }
+.nav-mode .demo-badge { background: #b6d2ff28; color: #d7e8ff; font-size: 8px; }
 .maneuver {
   position: relative;
   display: flex;
@@ -652,9 +652,9 @@ h1, h2, p, figure { margin: 0; }
   min-height: 62px;
   padding: 9px 36px 9px 10px;
   border-radius: 16px;
-  border: 1px solid #5cdfbd55;
-  background: #105248f5;
-  color: #f1fff9;
+  border: 1px solid #80a7ff70;
+  background: #1747bdf5;
+  color: #f5f8ff;
   box-shadow: 0 7px 22px #0007;
 }
 .maneuver-icon {
@@ -662,14 +662,14 @@ h1, h2, p, figure { margin: 0; }
   place-items: center;
   width: 35px;
   height: 35px;
-  color: #ccffeb;
+  color: #e6efff;
   flex: none;
 }
 .maneuver-icon svg { width: 32px; height: 32px; stroke-width: 2.5px; }
 .maneuver-copy { min-width: 0; display: grid; gap: 2px; }
 .maneuver-copy strong { font-size: clamp(17px, 5.3vw, 25px); line-height: 1.08; letter-spacing: -.03em; overflow-wrap: anywhere; }
 .maneuver-copy span { font-size: 11px; font-weight: 660; overflow-wrap: anywhere; }
-.maneuver-copy small { color: #b8e3d5; font-size: 10px; }
+.maneuver-copy small { color: #c9deff; font-size: 10px; }
 .maneuver-copy :is(span, small):empty { display: none; }
 .gps-retry { margin-top: 6px; background: var(--overlay); color: var(--overlay-text); }
 #navigation .map-button, #navigation .nav-steps {

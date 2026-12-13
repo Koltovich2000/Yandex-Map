@@ -53,13 +53,17 @@ let activeUtterance
 let pickField = ''
 let tilesReady = false
 const tripMusic = createTripMusic({
-  canPlay: () => Boolean(state.nav && !state.nav.finished && !state.muted && !document.hidden),
-  voiceBusy: () => Boolean(recognition || activeUtterance || window.speechSynthesis?.speaking),
+  canPlay: () => !state.muted && !document.hidden,
+  voiceBusy: () => Boolean(recognition || window.speechSynthesis?.speaking),
   onPlayback: playing => {
     if (playing) setAudioSession('playback')
     else if (!recognition && !activeUtterance) setAudioSession('auto')
   },
 })
+
+function prepareMusic() {
+  if (!state.muted) tripMusic.prepare()
+}
 
 function notice(message) {
   const toast = get('toast')
@@ -518,8 +522,6 @@ function startNavigation() {
     offRouteFix: null, rerouting: false, nextRerouteAt: 0, panel: false, north: false,
   }
   state.nav = nav
-  if (!state.muted) tripMusic.prepare()
-  tripMusic.start()
   stopGpsFollow()
   stopMapGpsWatch()
   map?.clearGPS()
@@ -636,7 +638,6 @@ function updateRouteProgress(nav, fix) {
   paintProgress()
   if (sample.finished) {
     nav.finished = true
-    tripMusic.stop()
     stopNavigationGPS(nav)
     sayCue({ maneuver: { type: 'arrive' } }, 0, true)
     void keepAwake?.release()
@@ -717,7 +718,6 @@ async function rerouteFromGPS(nav, fix) {
 function endNavigation() {
   stopNavigationGPS(state.nav)
   requests.reroute?.abort()
-  tripMusic.stop()
   cancelSpeech()
   void keepAwake?.release()
   keepAwake = undefined
@@ -859,20 +859,21 @@ const actions = {
   },
   go: startNavigation,
   'gps-retry': () => watchNavigationGPS(state.nav),
-  'nav-mute': () => {
+  'audio-mute': () => {
     state.muted = !state.muted
     persist('muted', state.muted)
     if (state.muted) {
       tripMusic.interrupt()
       cancelSpeech()
     } else {
-      if (!state.nav.finished) tripMusic.prepare()
-      if (state.nav.sample && !state.nav.status) {
+      prepareMusic()
+      if (state.nav?.sample && !state.nav.status) {
         const { sample } = state.nav
         sayCue(sample.finished ? { maneuver: { type: 'arrive' } } : sample.next, sample.finished ? 0 : sample.toManeuver, true)
       }
     }
-    paintNavFrame()
+    if (state.nav) paintNavFrame()
+    if (state.view === 'profile') render()
   },
   'nav-overview': toggleOverview,
   'nav-recenter': recenterNavigation,
@@ -973,11 +974,16 @@ document.addEventListener('keydown', event => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     tripMusic.interrupt()
-  } else if (state.nav && !state.nav.finished) {
-    if (!state.muted) tripMusic.prepare()
-    if (!keepAwake || keepAwake.released) void lockScreen()
+  } else {
+    prepareMusic()
+    if (state.nav && !state.nav.finished && (!keepAwake || keepAwake.released)) void lockScreen()
   }
 })
+for (const event of ['pointerup', 'click', 'keydown']) {
+  document.addEventListener(event, prepareMusic, true)
+}
+tripMusic.start()
+prepareMusic()
 window.addEventListener('beforeinstallprompt', event => { event.preventDefault(); pendingInstall = event })
 window.addEventListener('offline', () => mapNotice('Вы офлайн. Для новых данных карты нужен интернет.'))
 window.addEventListener('online', () => mapNotice(''))

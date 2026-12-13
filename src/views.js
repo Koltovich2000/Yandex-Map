@@ -195,6 +195,7 @@ function routePanel(state) {
 function settings(state) {
   return header('Профиль и настройки') + `
     <div class="panel-list">
+      ${option('audio-mute', state.muted ? 'muted' : 'sound', 'Звук приложения', state.muted ? 'Выключен' : 'Включён', !state.muted, 'aria-pressed="' + !state.muted + '"')}
       ${option('toggle-strong', 'sound', 'Крепкая лексика', state.strong ? 'Включена · 18+' : 'Выключена', state.strong, 'aria-pressed="' + state.strong + '"')}
     </div>
     <div class="voice-settings">
@@ -302,7 +303,7 @@ export function navFrame(state) {
     <div class="nav-tools">
       ${iconButton('nav-layers', 'layers', 'Слои карты', 'map-button')}
       ${iconButton('nav-parking', 'parking', 'Парковки рядом', 'map-button')}
-      ${iconButton('nav-mute', state.muted ? 'muted' : 'sound', state.muted ? 'Включить звук' : 'Выключить звук', 'map-button', 'aria-pressed="' + state.muted + '"')}
+      ${iconButton('audio-mute', state.muted ? 'muted' : 'sound', state.muted ? 'Включить звук' : 'Выключить звук', 'map-button', 'aria-pressed="' + state.muted + '"')}
     </div>
     <div class="nav-zoom">
       ${iconButton('nav-plus', 'plus', 'Приблизить', 'map-button')}
